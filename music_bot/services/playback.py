@@ -16,6 +16,26 @@ from music_bot.services.state import (
 from music_bot.services.youtube import get_stream_track
 
 
+class TrackAudio(discord.FFmpegOpusAudio):
+    """FFmpeg audio that counts packets, so silent failures can be detected."""
+
+    packets_read = 0
+
+    def read(self) -> bytes:
+        data = super().read()
+        if data:
+            self.packets_read += 1
+        return data
+
+
+async def send_message(text_channel, content: str) -> None:
+    """Send a status message without letting a failure interrupt playback."""
+    try:
+        await text_channel.send(content)
+    except discord.DiscordException as exc:
+        print(f"Could not send a message: {exc}")
+
+
 async def start_next_track(
     voice_client: discord.VoiceClient,
     guild_id: int,
@@ -47,35 +67,45 @@ async def start_next_track(
                 print(f"Could not load {track['title']}: {exc}")
                 if track["url"]:
                     break  # try the older link
+                await send_message(
+                    text_channel,
+                    f"Could not load **{track['title']}**, skipping it.",
+                )
 
         if not voice_client.is_connected():
             return
 
-        audio_source = discord.FFmpegOpusAudio(
+        audio_source = TrackAudio(
             track["url"],
             executable="ffmpeg",
             **FFMPEG_OPTIONS,
         )
 
-        def after_playback(error: Optional[Exception]) -> None:
-            if error:
-                print(f"Playback error for {track['title']}: {error}")
+        async def advance(failed: bool) -> None:
+            """Report the finished track if it failed, then start the next one."""
+            if failed:
+                await send_message(
+                    text_channel,
+                    f"Could not play **{track['title']}**.",
+                )
 
+            try:
+                await start_next_track(voice_client, guild_id, text_channel)
+            except Exception as exc:
+                print(f"Could not start the next track: {exc}")
+                await send_message(text_channel, "Could not start the next track.")
+
+        def after_playback(error: Optional[Exception]) -> None:
+            # FFmpeg failures such as a 403 do not set error: the audio is just empty.
+            failed = error is not None or audio_source.packets_read == 0
+
+            if failed:
+                reason = error or "FFmpeg produced no audio"
+                print(f"Playback error for {track['title']}: {reason}")
             elif loop_enabled.get(guild_id, False):
                 queue.appendleft(track)
 
-            future = asyncio.run_coroutine_threadsafe(
-                start_next_track(voice_client, guild_id, text_channel),
-                bot.loop,
-            )
-
-            def report_transition_error(done_future):
-                try:
-                    done_future.result()
-                except Exception as exc:
-                    print(f"Could not start the next track: {exc}")
-
-            future.add_done_callback(report_transition_error)
+            asyncio.run_coroutine_threadsafe(advance(failed), bot.loop)
 
         try:
             voice_client.play(audio_source, after=after_playback)
@@ -84,10 +114,7 @@ async def start_next_track(
             queue.appendleft(track)
             raise
 
-    try:
-        await text_channel.send(f"Now playing: **{track['title']}**")
-    except discord.DiscordException as exc:
-        print(f"Could not announce the track: {exc}")
+    await send_message(text_channel, f"Now playing: **{track['title']}**")
 
 
 async def connect_to_user_channel(
